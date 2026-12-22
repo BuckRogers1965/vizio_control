@@ -132,18 +132,15 @@ class VizioTV:
     
 
     def power_on(self):
-        """Turn TV on"""
-        # First try Wake-on-LAN if MAC address is available
+        """Turn TV on (sends WoL magic packet if MAC is known, then API power-on)"""
         if self.mac:
             print(f"Sending WoL magic packet to {self.mac}...")
             try:
-                send_wol(self.mac)
-                print("Waiting 5 seconds for TV to wake up...")
-                time.sleep(5)
+                targets = send_wol(self.mac)
+                print(f"WoL sent via {', '.join(targets)}")
             except Exception as e:
                 print(f"WoL failed: {e}, trying API command...")
-        
-        # Now try the API command
+
         data = {
             "KEYLIST": [{
                 "CODESET": 11,
@@ -151,19 +148,24 @@ class VizioTV:
                 "ACTION": "KEYPRESS"
             }]
         }
-        response = self._make_request("PUT", "/key_command/", data)
-        if response is None:
-            return False
-        
-        if response.status_code == 200:
-            return True
-        elif response.status_code == 401:
-            print("ERROR: Authentication failed. Your auth token is invalid.")
-            return False
-        else:
-            print(f"ERROR: Power on failed with status {response.status_code}")
-            print(f"Response: {response.text}")
-            return False
+
+        # Retry briefly after WoL so the TV has time to bring up its HTTPS API
+        attempts = 4 if self.mac else 1
+        for attempt in range(attempts):
+            response = self._make_request("PUT", "/key_command/", data)
+            if response is not None:
+                if response.status_code == 200:
+                    return True
+                elif response.status_code == 401:
+                    print("ERROR: Authentication failed. Your auth token is invalid.")
+                    return False
+                else:
+                    print(f"ERROR: Power on failed with status {response.status_code}")
+                    print(f"Response: {response.text}")
+                    return False
+            if attempt < attempts - 1:
+                time.sleep(2)
+        return False
 
     def power_on_old(self):
         """Turn TV on"""
@@ -215,11 +217,8 @@ class VizioTV:
         """Toggle power state"""
         is_on = self.get_power_state()
         if is_on is None:
-            print("ERROR: Could not determine power state")
-            send_wol(self.mac)
-            print("Waiting 5 seconds for TV to wake up...")
-            time.sleep(5)
-            return False
+            print("TV unreachable (likely asleep); waking with WoL + power on...")
+            return self.power_on()
         
         if is_on:
             print("TV is on, turning off...")
@@ -543,48 +542,208 @@ class VizioTV:
         return apps
 
 ###  end of class VizioTV  ###
-    
-import os
+
 import re
-
-def get_mac_from_ip(ip_address):
-    # Use system ARP command
-    output = os.popen(f'arp -a {ip_address}').read()
-    
-    # Extract MAC address (matches patterns like AA:BB:CC:DD:EE:FF or AA-BB-CC-DD-EE-FF)
-    mac_pattern = r'([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})'
-    match = re.search(mac_pattern, output)
-    
-    if match:
-        return match.group(0)
-    return None
-
-# Usage
-#tv_ip = "192.168.1.100"
-#tv_mac = get_mac_from_ip(tv_ip)
-#print(f"MAC address: {tv_mac}")
-
+import shutil
 import socket
 import struct
+import subprocess
 
-def send_wol(mac_address, broadcast_ip='255.255.255.255'):
-    # Remove separators from MAC address
-    mac = mac_address.replace(':', '').replace('-', '')
-    
-    # Create magic packet: 6 bytes of FF + 16 repetitions of MAC
-    data = b'FF' * 6 + (mac * 16).encode()
-    packet = b''
-    for i in range(0, len(data), 2):
-        packet += struct.pack('B', int(data[i:i+2], 16))
-    
-    # Send to broadcast address on port 9
+
+def normalize_mac(mac_address):
+    """Normalize a MAC address to lowercase colon-separated aa:bb:cc:dd:ee:ff."""
+    if not mac_address:
+        return None
+    hex_only = re.sub(r'[^0-9A-Fa-f]', '', mac_address).lower()
+    if len(hex_only) != 12:
+        return None
+    return ':'.join(hex_only[i:i+2] for i in range(0, 12, 2))
+
+
+def _run_cmd(args, timeout=4):
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return res.stdout if res.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def get_mac_from_ip(ip_address):
+    """Look up a device's MAC address from its IP using `ip neigh` (fallback `arp -a`)."""
+    mac_pattern = r'([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})'
+    if shutil.which("ip"):
+        out = _run_cmd(["ip", "neigh", "show", ip_address])
+        m = re.search(mac_pattern, out)
+        if m:
+            return normalize_mac(m.group(0))
+    if shutil.which("arp"):
+        out = _run_cmd(["arp", "-a", ip_address])
+        m = re.search(mac_pattern, out)
+        if m:
+            return normalize_mac(m.group(0))
+    return None
+
+
+def get_ip_from_mac(mac_address):
+    """Look up a device's current IPv4 address from its MAC using `ip neigh` (fallback `arp -a`)."""
+    target = normalize_mac(mac_address)
+    if not target:
+        return None
+
+    if shutil.which("ip"):
+        out = _run_cmd(["ip", "-4", "neigh", "show"])
+        fallback_ip = None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 5 or "lladdr" not in parts:
+                continue
+            ip_addr = parts[0]
+            ll_idx = parts.index("lladdr")
+            if ll_idx + 1 >= len(parts):
+                continue
+            if normalize_mac(parts[ll_idx + 1]) == target:
+                state = parts[-1].upper()
+                if state in ("REACHABLE", "DELAY", "PROBE", "PERMANENT"):
+                    return ip_addr
+                if state != "FAILED":
+                    fallback_ip = ip_addr
+        if fallback_ip:
+            return fallback_ip
+
+    if shutil.which("arp"):
+        out = _run_cmd(["arp", "-a"])
+        for line in out.splitlines():
+            m_mac = re.search(r'([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}', line)
+            m_ip = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', line)
+            if m_mac and m_ip and normalize_mac(m_mac.group(0)) == target:
+                return m_ip.group(1)
+
+    return None
+
+
+def discover_vizio_tvs(timeout=4):
+    """
+    Discover Vizio SmartCast TVs on the local network via mDNS (_viziocast._tcp).
+    Returns a list of dicts: {name, ip, port, mac, wifi_mac, eth_mac, model}.
+    """
+    devices = {}
+
+    if shutil.which("avahi-browse"):
+        out = _run_cmd(["avahi-browse", "-r", "-t", "-p", "_viziocast._tcp"], timeout=timeout + 2)
+        for line in out.splitlines():
+            if not line.startswith("="):
+                continue
+            fields = line.split(";")
+            if len(fields) < 9 or fields[2] != "IPv4":
+                continue
+            ip_addr = fields[7].strip()
+            try:
+                port = int(fields[8].strip())
+            except ValueError:
+                port = 7345
+            txt_raw = fields[9] if len(fields) > 9 else ""
+            txt = {}
+            for pair in re.findall(r'"([^"]+)"', txt_raw):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    txt[k] = v
+            wifi_mac = normalize_mac(txt.get("wifi"))
+            eth_mac = normalize_mac(txt.get("eth"))
+            arp_mac = get_mac_from_ip(ip_addr)
+            mac = arp_mac or wifi_mac or eth_mac
+            name = txt.get("name") or fields[3].replace("\\032", " ")
+            devices[ip_addr] = {
+                "name": name,
+                "ip": ip_addr,
+                "port": port,
+                "mac": mac,
+                "wifi_mac": wifi_mac,
+                "eth_mac": eth_mac,
+                "model": txt.get("mdl", ""),
+            }
+        if devices:
+            return list(devices.values())
+
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf
+
+        class _Listener:
+            def add_service(self, zc, service_type, name):
+                info = zc.get_service_info(service_type, name)
+                if not info or not info.addresses:
+                    return
+                ip_addr = socket.inet_ntoa(info.addresses[0])
+                props = {
+                    (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else str(v))
+                    for k, v in (info.properties or {}).items()
+                }
+                wifi_mac = normalize_mac(props.get("wifi"))
+                eth_mac = normalize_mac(props.get("eth"))
+                devices[ip_addr] = {
+                    "name": props.get("name") or name.split(".")[0],
+                    "ip": ip_addr,
+                    "port": info.port or 7345,
+                    "mac": get_mac_from_ip(ip_addr) or wifi_mac or eth_mac,
+                    "wifi_mac": wifi_mac,
+                    "eth_mac": eth_mac,
+                    "model": props.get("mdl", ""),
+                }
+
+            def update_service(self, zc, service_type, name):
+                self.add_service(zc, service_type, name)
+
+            def remove_service(self, zc, service_type, name):
+                pass
+
+        zc = Zeroconf()
+        try:
+            ServiceBrowser(zc, "_viziocast._tcp.local.", _Listener())
+            time.sleep(min(timeout, 3))
+        finally:
+            zc.close()
+    except ImportError:
+        pass
+
+    return list(devices.values())
+
+
+def get_broadcast_addresses():
+    """Return local IPv4 subnet broadcast addresses plus 255.255.255.255."""
+    addrs = []
+    if shutil.which("ip"):
+        out = _run_cmd(["ip", "-4", "-o", "addr", "show", "scope", "global"])
+        for m in re.finditer(r'brd\s+(\d{1,3}(?:\.\d{1,3}){3})', out):
+            bcast = m.group(1)
+            if bcast not in addrs:
+                addrs.append(bcast)
+    if "255.255.255.255" not in addrs:
+        addrs.append("255.255.255.255")
+    return addrs
+
+
+def send_wol(mac_address, broadcast_ip=None, repeats=3):
+    """Send Wake-on-LAN magic packets to local subnet broadcast(s) and 255.255.255.255."""
+    norm = normalize_mac(mac_address)
+    if not norm:
+        raise ValueError(f"Invalid MAC address: {mac_address}")
+
+    mac_bytes = bytes.fromhex(norm.replace(':', ''))
+    packet = bytes([0xFF]) * 6 + mac_bytes * 16
+
+    targets = [broadcast_ip] if broadcast_ip else get_broadcast_addresses()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.sendto(packet, (broadcast_ip, 9))
-    sock.close()
+    try:
+        for i in range(repeats):
+            for addr in targets:
+                for port in (9, 7):
+                    sock.sendto(packet, (addr, port))
+            if i < repeats - 1:
+                time.sleep(0.1)
+    finally:
+        sock.close()
+    return targets
 
-# Usage
-#send_wol('AA:BB:CC:DD:EE:FF')  # Your TV's MAC address
 
 def load_config():
     """Load config from file"""
@@ -599,6 +758,7 @@ def load_config():
             print(f"WARNING: Could not load config file: {e}")
     return {}
 
+
 def save_config(ip, auth_token, tv_mac):
     """Save config to file"""
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -607,7 +767,7 @@ def save_config(ip, auth_token, tv_mac):
     config = {
         "ip": ip,
         "auth_token": auth_token,
-        "mac": tv_mac
+        "mac": normalize_mac(tv_mac) if tv_mac else None
     }
     
     try:
@@ -619,13 +779,64 @@ def save_config(ip, auth_token, tv_mac):
         print(f"ERROR: Could not save config: {e}")
         return False
 
+
+def resolve_tv_connection(config=None, persist=True):
+    """
+    Resolve the TV's current IP and MAC:
+      1. Look up IP from saved MAC in the local ARP/neighbor table (`ip neigh`).
+      2. If not found (or no MAC saved), discover via mDNS (`_viziocast._tcp`).
+      3. Fall back to the saved IP in vizio_config.json.
+    Updates vizio_config.json if the IP or MAC changed/was missing.
+    """
+    if config is None:
+        config = load_config()
+
+    saved_ip = config.get("ip")
+    saved_mac = normalize_mac(config.get("mac"))
+    auth_token = config.get("auth_token")
+
+    resolved_ip = None
+    resolved_mac = saved_mac
+
+    if saved_mac:
+        resolved_ip = get_ip_from_mac(saved_mac)
+
+    if not resolved_ip:
+        tvs = discover_vizio_tvs()
+        if tvs:
+            chosen = None
+            if saved_mac:
+                for tv in tvs:
+                    if saved_mac in (tv.get("mac"), tv.get("wifi_mac"), tv.get("eth_mac")):
+                        chosen = tv
+                        break
+            if chosen is None:
+                chosen = tvs[0]
+            resolved_ip = chosen.get("ip")
+            if not resolved_mac:
+                resolved_mac = chosen.get("mac")
+
+    if not resolved_ip:
+        resolved_ip = saved_ip
+
+    if resolved_ip and not resolved_mac:
+        resolved_mac = get_mac_from_ip(resolved_ip)
+
+    if persist and auth_token and resolved_ip:
+        if resolved_ip != saved_ip or (resolved_mac and resolved_mac != saved_mac):
+            save_config(resolved_ip, auth_token, resolved_mac)
+
+    return resolved_ip, resolved_mac
+
+
 def show_help():
     """Show help message"""
     print("Vizio TV Control")
     print("\nUsage:")
     print("  python vizio_control.py <tv_ip> <command> [args]")
     print("\nBasic Commands:")
-    print("  ip_addr    - Pair with TV (first time setup)")
+    print("  discover   - Find Vizio TVs on the local network via mDNS")
+    print("  pair       - Auto-discover and pair with TV (or pass <tv_ip>)")
     print("  on         - Turn TV on")
     print("  off        - Turn TV off")
     print("  toggle     - Toggle power state")
@@ -717,6 +928,32 @@ def main():
     
     first_arg = sys.argv[1]
     
+    if first_arg == "help":
+        show_help()
+        sys.exit(0)
+
+    if first_arg == "discover":
+        tvs = discover_vizio_tvs()
+        if not tvs:
+            print("No Vizio TVs found via mDNS (_viziocast._tcp).")
+            sys.exit(1)
+        print(f"Found {len(tvs)} Vizio TV(s):")
+        for tv_info in tvs:
+            print(f"  - {tv_info['name']} ({tv_info.get('model') or 'Vizio'}) -> {tv_info['ip']}:{tv_info['port']}  MAC={tv_info.get('mac')}")
+        sys.exit(0)
+
+    if first_arg == "pair":
+        tv_ip = sys.argv[2] if len(sys.argv) > 2 else None
+        if not tv_ip:
+            tvs = discover_vizio_tvs()
+            if not tvs:
+                print("ERROR: Could not auto-discover a Vizio TV. Pass its IP: python vizio_control.py <tv_ip>")
+                sys.exit(1)
+            tv_ip = tvs[0]['ip']
+            print(f"Discovered {tvs[0]['name']} at {tv_ip}")
+        success = do_pairing(tv_ip)
+        sys.exit(0 if success else 1)
+
     # Check if first arg looks like an IP address
     if '.' in first_arg or first_arg == 'viziocasttv.local':
         # First arg is IP
@@ -730,22 +967,26 @@ def main():
             if not success:
                 sys.exit(1)
             config = load_config()
+        tv_mac = config.get('mac') or get_mac_from_ip(tv_ip)
     else:
-        # First arg is command, use saved IP
-        if not config.get('ip') or not config.get('auth_token'):
-            print("ERROR: No saved config. Provide IP address first.")
-            print("Usage: python vizio_control.py <tv_ip>")
-            sys.exit(1)
-        tv_ip = config['ip']
+        # First arg is command: resolve IP via saved MAC -> mDNS -> saved IP
         command = first_arg
+        tv_ip, tv_mac = resolve_tv_connection(config)
+        config = load_config()
+        if not tv_ip or not config.get('auth_token'):
+            if tv_ip and not config.get('auth_token'):
+                print(f"Found TV at {tv_ip}, but no pairing token yet. Run: python vizio_control.py pair")
+            else:
+                print("ERROR: No saved config and could not auto-discover TV.")
+                print("Usage: python vizio_control.py pair  (or python vizio_control.py <tv_ip>)")
+            sys.exit(1)
     
     if command == "help":
         show_help()
         sys.exit(0)
     
     auth_token = config['auth_token']
-    
-    tv = VizioTV(tv_ip, auth_token, config['mac'])
+    tv = VizioTV(tv_ip, auth_token, tv_mac)
     
     # Execute command
     if command == "on":

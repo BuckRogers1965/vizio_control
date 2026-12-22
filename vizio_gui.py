@@ -14,7 +14,7 @@ os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 import pygame
 import sys
 import json
-from vizio_control import VizioTV, load_config
+from vizio_control import VizioTV, load_config, resolve_tv_connection
 
 # Initialize Pygame
 pygame.init()
@@ -78,16 +78,16 @@ class Button:
         return False
 
 class RemoteGUI:
-    def __init__(self, tv_ip):
-        self.tv_ip = tv_ip
+    def __init__(self, tv_ip=None):
         config = load_config()
+        resolved_ip, resolved_mac = resolve_tv_connection(config)
+        self.tv_ip = tv_ip or resolved_ip
         
-        if not config.get('ip') or not config.get('auth_token'):
-            print("ERROR: No pairing found. Run vizio_control.py first to pair.")
+        if not self.tv_ip or not config.get('auth_token'):
+            print("ERROR: No pairing found. Run vizio_control.py pair first.")
             sys.exit(1)
             
-        #self.tv = VizioTV(tv_ip, config['auth_token'])
-        self.tv = VizioTV(tv_ip, config['auth_token'], config.get('mac'))
+        self.tv = VizioTV(self.tv_ip, config['auth_token'], resolved_mac)
         self.power_state = None
         self.status_message = "Ready"
         self.buttons = []

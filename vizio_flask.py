@@ -5,18 +5,19 @@ Requires: flask, requests
 Install: pip install flask requests
 """
 from flask import Flask, render_template, jsonify, request
-from vizio_control import VizioTV, load_config
+from vizio_control import VizioTV, load_config, resolve_tv_connection
 import sys
 
 app = Flask(__name__)
 
-# Load config and initialize TV
+# Load config and resolve TV IP via saved MAC -> mDNS fallback -> saved IP
 config = load_config()
-if not config.get('ip') or not config.get('auth_token'):
-    print("ERROR: No pairing found. Run vizio_control.py first to pair.")
+tv_ip, tv_mac = resolve_tv_connection(config)
+if not tv_ip or not config.get('auth_token'):
+    print("ERROR: No pairing found. Run vizio_control.py pair first.")
     sys.exit(1)
 
-tv = VizioTV(config['ip'], config['auth_token'], config.get('mac'))
+tv = VizioTV(tv_ip, config['auth_token'], tv_mac)
 
 @app.route('/')
 def index():
@@ -129,7 +130,7 @@ if __name__ == '__main__':
     warnings.filterwarnings('ignore', message='Unverified HTTPS request')
     
     print(f"\n🖥️  Vizio TV Remote Control Server")
-    print(f"📺 TV: {config['ip']}")
+    print(f"📺 TV: {tv.ip} (MAC: {tv.mac})")
     print(f"🌐 Access from any device on your network:")
     print(f"   http://localhost:5000")
     print(f"   http://<your-computer-ip>:5000")
